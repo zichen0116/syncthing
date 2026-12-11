@@ -987,6 +987,71 @@ func TestIssue5009(t *testing.T) {
 	}
 }
 
+func TestIssue10977Include(t *testing.T) {
+	// The same #include line in two different files must load both
+	// targets, as nested includes resolve relative to the including
+	// file: https://github.com/syncthing/syncthing/issues/10977
+	testFs := newTestFS()
+
+	for _, dir := range []string{"rules-a", "rules-b"} {
+		if err := testFs.Mkdir(dir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		".stignore":     "#include rules-a/main\n#include rules-b/main\n",
+		"rules-a/main":  "#include extra\n",
+		"rules-a/extra": "/rules-a.txt\n",
+		"rules-b/main":  "#include extra\n",
+		"rules-b/extra": "/rules-b.txt\n",
+	}
+	for name, content := range files {
+		if err := fs.WriteFile(testFs, name, []byte(content), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pats := New(testFs)
+	if err := pats.Load(".stignore"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, file := range []string{"rules-a.txt", "rules-b.txt"} {
+		if !pats.Match(file).IsIgnored() {
+			t.Errorf("Incorrect match for %q: should be ignored", file)
+		}
+	}
+}
+
+func TestIssue10977Escape(t *testing.T) {
+	// The same pattern text in two files with different #escape
+	// characters means something different in each file, so both must
+	// be kept: https://github.com/syncthing/syncthing/issues/10977
+	testFs := newTestFS()
+
+	files := map[string]string{
+		".stignore": "#include esc-pct\n#include esc-bs\n",
+		"esc-pct":   "#escape=%\ndraft%a.txt\n",
+		"esc-bs":    "draft%a.txt\n",
+	}
+	for name, content := range files {
+		if err := fs.WriteFile(testFs, name, []byte(content), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pats := New(testFs)
+	if err := pats.Load(".stignore"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, file := range []string{"drafta.txt", "draft%a.txt"} {
+		if !pats.Match(file).IsIgnored() {
+			t.Errorf("Incorrect match for %q: should be ignored", file)
+		}
+	}
+}
+
 func TestSpecialChars(t *testing.T) {
 	testFs := newTestFS()
 

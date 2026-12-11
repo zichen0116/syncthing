@@ -191,7 +191,7 @@ func (m *Matcher) Parse(r io.Reader, file string) error {
 }
 
 func (m *Matcher) parseLocked(r io.Reader, file string) error {
-	lines, patterns, err := parseIgnoreFile(m.fs, r, file, m.changeDetector, make(map[string]struct{}))
+	lines, patterns, err := parseIgnoreFile(m.fs, r, file, m.changeDetector, make(map[string]struct{}), make(map[string]struct{}))
 	// Error is saved and returned at the end. We process the patterns
 	// (possibly blank) anyway.
 
@@ -320,7 +320,7 @@ func loadIgnoreFile(ffs fs.Filesystem, file string) (fs.File, fs.FileInfo, error
 	return fd, info, err
 }
 
-func loadParseIncludeFile(filesystem fs.Filesystem, file string, cd ChangeDetector, linesSeen map[string]struct{}) ([]Pattern, error) {
+func loadParseIncludeFile(filesystem fs.Filesystem, file string, cd ChangeDetector, linesSeen map[string]struct{}, includesSeen map[string]struct{}) ([]Pattern, error) {
 	// Allow escaping the folders filesystem.
 	// TODO: Deprecate, somehow?
 	if filesystem.Type() == fs.FilesystemTypeBasic {
@@ -352,7 +352,7 @@ func loadParseIncludeFile(filesystem fs.Filesystem, file string, cd ChangeDetect
 
 	cd.Remember(filesystem, file, info.ModTime())
 
-	_, patterns, err := parseIgnoreFile(filesystem, fd, file, cd, linesSeen)
+	_, patterns, err := parseIgnoreFile(filesystem, fd, file, cd, linesSeen, includesSeen)
 	return patterns, err
 }
 
@@ -449,7 +449,7 @@ func nativeUnicodeNorm(s string) string {
 	return norm.NFC.String(s)
 }
 
-func parseIgnoreFile(fs fs.Filesystem, fd io.Reader, currentFile string, cd ChangeDetector, linesSeen map[string]struct{}) ([]string, []Pattern, error) {
+func parseIgnoreFile(fs fs.Filesystem, fd io.Reader, currentFile string, cd ChangeDetector, linesSeen map[string]struct{}, includesSeen map[string]struct{}) ([]string, []Pattern, error) {
 	var patterns []Pattern
 
 	addPattern := func(line string) error {
@@ -501,10 +501,6 @@ func parseIgnoreFile(fs fs.Filesystem, fd io.Reader, currentFile string, cd Chan
 			return nil, nil, fmt.Errorf("failed to parse #escape= line in ignore file: %q", line)
 		}
 
-		if _, ok := linesSeen[line]; ok {
-			continue
-		}
-		linesSeen[line] = struct{}{}
 		switch {
 		case line == "":
 			continue
@@ -539,8 +535,15 @@ func parseIgnoreFile(fs fs.Filesystem, fd io.Reader, currentFile string, cd Chan
 			}
 
 			includeFile := filepath.Join(filepath.Dir(currentFile), includeRel)
+			// Includes resolve relative to the including file, so the
+			// same line can refer to different files: dedupe by the
+			// resolved path, not by the raw line.
+			if _, ok := includesSeen[includeFile]; ok {
+				continue
+			}
+			includesSeen[includeFile] = struct{}{}
 			var includePatterns []Pattern
-			if includePatterns, err = loadParseIncludeFile(fs, includeFile, cd, linesSeen); err == nil {
+			if includePatterns, err = loadParseIncludeFile(fs, includeFile, cd, linesSeen, includesSeen); err == nil {
 				patterns = append(patterns, includePatterns...)
 				includedPatterns += len(includePatterns)
 			} else {
@@ -550,14 +553,24 @@ func parseIgnoreFile(fs fs.Filesystem, fd io.Reader, currentFile string, cd Chan
 				// there is none, rather than a broken include.
 				err = parseError(fmt.Errorf("failed to load include file %s: %w", includeFile, err))
 			}
-		case strings.HasSuffix(line, "/**"):
-			err = addPattern(line)
-		case strings.HasSuffix(line, "/"):
-			err = addPattern(line + "**")
 		default:
-			err = addPattern(line)
-			if err == nil {
-				err = addPattern(line + "/**")
+			// Dedupe pattern lines after the escape translation, so the
+			// same text in files with different #escape settings is
+			// kept in both: it means something different in each file.
+			if _, ok := linesSeen[line]; ok {
+				continue
+			}
+			linesSeen[line] = struct{}{}
+			switch {
+			case strings.HasSuffix(line, "/**"):
+				err = addPattern(line)
+			case strings.HasSuffix(line, "/"):
+				err = addPattern(line + "**")
+			default:
+				err = addPattern(line)
+				if err == nil {
+					err = addPattern(line + "/**")
+				}
 			}
 		}
 		if err != nil {
